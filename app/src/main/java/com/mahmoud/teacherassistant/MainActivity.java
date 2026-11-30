@@ -44,7 +44,9 @@ import com.google.firebase.Timestamp;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -52,6 +54,8 @@ import java.util.Map;
 import java.util.Date;
 import java.util.Locale;
 import java.util.UUID;
+
+import javax.net.ssl.HttpsURLConnection;
 
 import org.json.JSONObject;
 import org.json.JSONArray;
@@ -183,6 +187,13 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(
                 new AndroidPhoneAuth(),
                 "AndroidPhoneAuth"
+        );
+
+        // Fallback only for the OTP Worker when a device's WebView cannot make
+        // a network fetch. The destination is fixed; JavaScript cannot supply a URL.
+        webView.addJavascriptInterface(
+                new AndroidOtpNetwork(),
+                "AndroidOtpNetwork"
         );
 
         webView.addJavascriptInterface(
@@ -602,6 +613,82 @@ public class MainActivity extends Activity {
             FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
             return user == null ? "" : user.getUid();
         }
+    }
+
+    private class AndroidOtpNetwork {
+        private static final String OTP_ENDPOINT =
+                "https://teacher-assistant-otp.mahmoudhamdyfb51.workers.dev";
+
+        @JavascriptInterface
+        public void postOtp(String requestJson, String requestId) {
+            final String safeId = requestId == null ? "" : requestId.replaceAll("[^a-zA-Z0-9_-]", "");
+            if (safeId.isEmpty() || requestJson == null || requestJson.length() > 4096) {
+                sendOtpNetworkResult(safeId, false, 0, "", "تعذر تجهيز طلب التأكيد.");
+                return;
+            }
+            new Thread(() -> {
+                HttpsURLConnection connection = null;
+                try {
+                    JSONObject request = new JSONObject(requestJson);
+                    String action = request.optString("action", "");
+                    if (!"start".equals(action) && !"verify".equals(action)) {
+                        throw new IllegalArgumentException("unsupported action");
+                    }
+                    connection = (HttpsURLConnection) new URL(OTP_ENDPOINT).openConnection();
+                    connection.setRequestMethod("POST");
+                    connection.setConnectTimeout(15000);
+                    connection.setReadTimeout(20000);
+                    connection.setDoOutput(true);
+                    connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    connection.setRequestProperty("Accept", "application/json");
+                    byte[] bytes = requestJson.getBytes("UTF-8");
+                    connection.setFixedLengthStreamingMode(bytes.length);
+                    try (OutputStream output = connection.getOutputStream()) {
+                        output.write(bytes);
+                    }
+                    int status = connection.getResponseCode();
+                    InputStream input = status >= 200 && status < 400
+                            ? connection.getInputStream() : connection.getErrorStream();
+                    String response = readOtpResponse(input);
+                    sendOtpNetworkResult(safeId, true, status, response, "");
+                } catch (Exception ignored) {
+                    sendOtpNetworkResult(safeId, false, 0, "",
+                            "تعذر الاتصال بخدمة التأكيد من هذا الهاتف. تحقق من الإنترنت أو جرّب شبكة أخرى.");
+                } finally {
+                    if (connection != null) connection.disconnect();
+                }
+            }, "teacher-assistant-otp").start();
+        }
+    }
+
+    private String readOtpResponse(InputStream input) throws Exception {
+        if (input == null) return "";
+        try (InputStream stream = input; ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[2048];
+            int total = 0;
+            int count;
+            while ((count = stream.read(buffer)) != -1) {
+                total += count;
+                if (total > 16384) throw new IllegalArgumentException("response too large");
+                output.write(buffer, 0, count);
+            }
+            return output.toString("UTF-8");
+        }
+    }
+
+    private void sendOtpNetworkResult(String requestId, boolean success, int status,
+                                      String response, String error) {
+        runOnUiThread(() -> {
+            if (webView == null) return;
+            String js = "window.dispatchEvent(new CustomEvent('teacherassistant:otp-network',{detail:{id:"
+                    + JSONObject.quote(requestId == null ? "" : requestId)
+                    + ",success:" + success
+                    + ",status:" + status
+                    + ",response:" + JSONObject.quote(response == null ? "" : response)
+                    + ",error:" + JSONObject.quote(error == null ? "" : error)
+                    + "}}));";
+            webView.evaluateJavascript(js, null);
+        });
     }
 
     private void sendPhoneAuthResult(boolean success, String error, String uid) {
