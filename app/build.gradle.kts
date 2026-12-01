@@ -11,8 +11,8 @@ android {
         applicationId = "com.mahmoud.teacherassistant"
         minSdk = 24
         targetSdk = 36
-        versionCode = 140
-        versionName = "1.34.8"
+        versionCode = 141
+        versionName = "1.34.9"
     }
 
   signingConfigs {
